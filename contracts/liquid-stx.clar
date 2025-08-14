@@ -211,3 +211,108 @@
     )
   )
 )
+
+;; LIQUIDATION ENGINE
+
+;; Execute Undercollateralized Position Liquidation
+(define-public (liquidate (vault-owner principal))
+  (let (
+      (vault (unwrap! (map-get? vaults vault-owner) err-low-balance))
+      (collateral (get collateral vault))
+      (debt (get debt vault))
+      (collateral-value (* collateral (var-get last-price)))
+    )
+    (begin
+      ;; System integrity checks
+      (asserts! (var-get initialized) err-not-initialized)
+      (asserts! (var-get price-valid) err-invalid-price)
+      (asserts! (is-authorized-liquidator tx-sender) err-owner-only)
+
+      ;; Position validation
+      (asserts! (> debt u0) err-invalid-parameter)
+
+      ;; Confirm liquidation threshold breach
+      (asserts!
+        (< (* collateral-value u100) (* debt (var-get liquidation-ratio)))
+        err-insufficient-collateral
+      )
+
+      ;; Execute atomic liquidation
+      (let ((collateral-to-transfer collateral))
+        ;; Clear position to prevent reentrancy attacks
+        (map-delete vaults vault-owner)
+        ;; Transfer collateral to liquidator
+        (try! (as-contract (stx-transfer? collateral-to-transfer (as-contract tx-sender) tx-sender)))
+        (ok true)
+      )
+    )
+  )
+)
+
+;; ORACLE PRICE MANAGEMENT
+
+;; Update Market Price Data
+(define-public (update-price (new-price uint))
+  (begin
+    (asserts! (is-authorized-oracle tx-sender) err-owner-only)
+    (asserts! (is-valid-price new-price) err-invalid-parameter)
+    (var-set last-price new-price)
+    (var-set price-valid true)
+    (ok true)
+  )
+)
+
+;; GOVERNANCE & RISK PARAMETER CONTROLS
+
+;; Adjust Minimum Collateral Requirements
+(define-public (set-minimum-collateral-ratio (new-ratio uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-valid-ratio new-ratio) err-invalid-parameter)
+    (asserts! (> new-ratio (var-get liquidation-ratio)) err-invalid-parameter)
+    (var-set minimum-collateral-ratio new-ratio)
+    (ok true)
+  )
+)
+
+;; Configure Liquidation Trigger Point
+(define-public (set-liquidation-ratio (new-ratio uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-valid-ratio new-ratio) err-invalid-parameter)
+    (asserts! (< new-ratio (var-get minimum-collateral-ratio))
+      err-invalid-parameter
+    )
+    (var-set liquidation-ratio new-ratio)
+    (ok true)
+  )
+)
+
+;; Update Protocol Revenue Rate
+(define-public (set-stability-fee (new-fee uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-valid-fee new-fee) err-invalid-parameter)
+    (var-set stability-fee new-fee)
+    (ok true)
+  )
+)
+
+;; Network Participant Management
+(define-public (add-liquidator (liquidator principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (not (is-authorized-liquidator liquidator)) err-invalid-parameter)
+    (map-set liquidators liquidator true)
+    (ok true)
+  )
+)
+
+(define-public (remove-liquidator (liquidator principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-authorized-liquidator liquidator) err-invalid-parameter)
+    (map-delete liquidators liquidator)
+    (ok true)
+  )
+)
