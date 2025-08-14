@@ -99,3 +99,115 @@
     (<= ratio maximum-ratio)
   )
 )
+
+(define-private (is-valid-fee (fee uint))
+  (<= fee maximum-fee)
+)
+
+;; CORE PROTOCOL FUNCTIONS
+
+;; Initialize Protocol with Starting Price
+(define-public (initialize (stx-price uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (not (var-get initialized)) err-already-initialized)
+    (asserts! (is-valid-price stx-price) err-invalid-parameter)
+    (var-set last-price stx-price)
+    (var-set price-valid true)
+    (var-set initialized true)
+    (ok true)
+  )
+)
+
+;; Deposit STX Collateral to Create/Expand Position
+(define-public (create-vault (collateral-amount uint))
+  (let ((existing-vault (default-to {
+      collateral: u0,
+      debt: u0,
+      last-fee-timestamp: stacks-block-height,
+    }
+      (map-get? vaults tx-sender)
+    )))
+    (begin
+      (asserts! (var-get initialized) err-not-initialized)
+      (asserts! (not (var-get emergency-shutdown)) err-emergency-shutdown)
+      (try! (stx-transfer? collateral-amount tx-sender (as-contract tx-sender)))
+      (map-set vaults tx-sender
+        (merge existing-vault { collateral: (+ collateral-amount (get collateral existing-vault)) })
+      )
+      (ok true)
+    )
+  )
+)
+
+;; Generate Synthetic Tokens Against Collateral
+(define-public (mint-stablecoin (amount uint))
+  (let (
+      (vault (unwrap! (map-get? vaults tx-sender) err-low-balance))
+      (current-collateral (get collateral vault))
+      (current-debt (get debt vault))
+      (new-debt (+ current-debt amount))
+      (collateral-value (* current-collateral (var-get last-price)))
+    )
+    (begin
+      (asserts! (var-get initialized) err-not-initialized)
+      (asserts! (not (var-get emergency-shutdown)) err-emergency-shutdown)
+      (asserts! (var-get price-valid) err-invalid-price)
+      ;; Ensure position remains safely collateralized
+      (asserts!
+        (>= (* collateral-value u100)
+          (* new-debt (var-get minimum-collateral-ratio))
+        )
+        err-below-mcr
+      )
+      (map-set vaults tx-sender (merge vault { debt: new-debt }))
+      (ok true)
+    )
+  )
+)
+
+;; Repay Outstanding Debt
+(define-public (repay-debt (amount uint))
+  (let (
+      (vault (unwrap! (map-get? vaults tx-sender) err-low-balance))
+      (current-debt (get debt vault))
+    )
+    (begin
+      (asserts! (var-get initialized) err-not-initialized)
+      (asserts! (>= current-debt amount) err-low-balance)
+      (map-set vaults tx-sender (merge vault { debt: (- current-debt amount) }))
+      (ok true)
+    )
+  )
+)
+
+;; Withdraw Excess Collateral
+(define-public (withdraw-collateral (amount uint))
+  (let (
+      (vault (unwrap! (map-get? vaults tx-sender) err-low-balance))
+      (current-collateral (get collateral vault))
+      (current-debt (get debt vault))
+      (new-collateral (- current-collateral amount))
+      (collateral-value (* new-collateral (var-get last-price)))
+    )
+    (begin
+      (asserts! (var-get initialized) err-not-initialized)
+      (asserts! (not (var-get emergency-shutdown)) err-emergency-shutdown)
+      (asserts! (var-get price-valid) err-invalid-price)
+      (asserts! (>= current-collateral amount) err-low-balance)
+      ;; Maintain minimum collateral ratio after withdrawal
+      (asserts!
+        (or
+          (is-eq current-debt u0)
+          (>= (* collateral-value u100)
+            (* current-debt (var-get minimum-collateral-ratio))
+          )
+        )
+        err-below-mcr
+      )
+      (try! (as-contract (stx-transfer? amount (as-contract tx-sender) tx-sender)))
+      (map-set vaults tx-sender (merge vault { collateral: new-collateral }))
+      (ok true)
+    )
+  )
+)
